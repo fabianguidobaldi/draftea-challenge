@@ -1,0 +1,1694 @@
+ ▐▛███▛█   Claude Code v2.1.346
+▝▜██████▀  Opus 5.5 · Claude Pro
+ ▝▝   ▝▝   ~/Repositorios/draftea-dsa
+
+
+❯ /clear                                                                        
+
+❯ Before the next iteration, a couple of points I'd like to mention after       
+  reviewing the draft:                                                          
+  - Prices held in memory -> we should keep prices in a in-memory cache instead 
+  of a Redis? We need to do the math.                                           
+  - I'm a bit confused on the terms: we have 1 PostgreSQL in the graph, but we  
+  talk about shards all the time.                                               
+
+  Ran 6 shell commands · 1 failed (ctrl+o to expand)
+
+⏺ I'll fix the shard confusion in the draft first, since the diagram is
+  misleading there.
+
+⏺ Bash(cd /Users/fabian/Repositorios/draftea-dsa; cat >
+      /private/tmp/claude-501/s/040426648559/scratchpad/edit.py <<'EOF'
+      p="docs/architecture.md"…)
+  ⎿  # Architecture
+
+     ## Approach
+     … +72 lines (ctrl+o to expand)
+  ⎿  Updated docs/architecture.md +10 -3
+       4 
+       5  All of a user's data (wallet, ledger, bets, outgoing events) li
+          ves in one PostgreSQL shard. Every money movement is one local
+          transaction on that shard, so there is no step where money has
+          left one place and not reached the other.
+       6 
+       7 +**What we mean by shard:** one of 8 separate PostgreSQL databas
+         +es. All 8 have the same tables, but each holds a different 1/8 
+         +of the users. Each shard runs on 3 servers: a primary that take
+         +s every write, and 2 standbys that copy it, serve balance reads
+         + and replace it if it fails. That is 24 database servers in tot
+         +al.                                                            
+       8 +                                                               
+       9  ## Context
+      10 
+      11  ```mermaid
+     ...
+      40      worker["Settlement workers"]
+      41      publisher["Event publisher"]
+      42      jobs["Scheduled jobs<br/>reconcile, snapshot, archive"]
+      41 -    db[("PostgreSQL, 8 shards by user<br/>1 primary + 2 standby
+         -s each")]                                                      
+      43 +    subgraph db["PostgreSQL: 8 separate databases, users split 
+         +between them"]                                                 
+      44 +      s1[("Shard 1<br/>1 primary + 2 standbys")]               
+      45 +      s2[("Shard 2<br/>1 primary + 2 standbys")]               
+      46 +      more["Shards 3 to 7"]                                    
+      47 +      s8[("Shard 8<br/>1 primary + 2 standbys")]               
+      48 +    end                                                        
+      49      kafka[["Kafka"]]
+      50      archive[("Write-once storage<br/>5 years")]
+      51    end
+     ...
+      54    odds --> api
+      55    payments <--> api
+      56    results --> receiver
+      50 -  api -->|"writes to primary, balance reads from standbys"| db 
+      51 -  receiver -->|"saves result on every shard"| db               
+      57 +  api -->|"only the user's shard: writes to primary, balance re
+         +ads from standbys"| db                                         
+      58 +  receiver -->|"saves result on all 8 shards"| db              
+      59    worker --> db
+      60    publisher -->|"reads unsent events"| db
+      61    publisher --> kafka
+
+⏺ I'd keep prices in memory. On the second point, you're right: the graph was
+  misleading, and I've fixed it.
+
+  1. Prices: memory or Redis?
+
+  Inputs marked (est.) are my guesses, not from the brief.
+
+  ┌──────────────────┬────────────────────────────┬─────────────────────────┐
+  │                  │            Math            │         Result          │
+  ├──────────────────┼────────────────────────────┼─────────────────────────┤
+  │                  │ 300 matches × 4 markets ×  │                         │
+  │ Prices to hold   │ ~3 selections (est.) =     │ ~1 MB at 200 bytes each │
+  │                  │ 3,600, rounded up to 5,000 │  (est.)                 │
+  │                  │  for other sports          │                         │
+  ├──────────────────┼────────────────────────────┼─────────────────────────┤
+  │                  │ 100 live matches (est.) ×  │                         │
+  │ Price updates    │ 4 markets × 10 changes/s   │ 4,000/s, ~0.8 MB/s      │
+  │                  │ (est.)                     │                         │
+  ├──────────────────┼────────────────────────────┼─────────────────────────┤
+  │ In memory:       │                            │                         │
+  │ updates sent to  │ 4,000/s × 20 instances     │ 80,000 messages/s, ~16  │
+  │ all API          │ (est.)                     │ MB/s in total           │
+  │ instances        │                            │                         │
+  ├──────────────────┼────────────────────────────┼─────────────────────────┤
+  │                  │                            │ 16,000 operations/s,    │
+  │ Redis: load      │ 12,000 reads/s in the      │ where one node          │
+  │                  │ burst + 4,000 writes/s     │ typically handles       │
+  │                  │                            │ ~100,000                │
+  ├──────────────────┼────────────────────────────┼─────────────────────────┤
+  │ Redis: added     │ One network call per bet   │ ~1 ms of our 400 ms     │
+  │ latency          │                            │                         │
+  └──────────────────┴────────────────────────────┴─────────────────────────┘
+
+  Both options can handle the load, so capacity and latency don't decide it.
+  These do:
+
+  ┌───────────────┬─────────────────────┬───────────────────────────────────┐
+  │               │      In memory      │               Redis               │
+  ├───────────────┼─────────────────────┼───────────────────────────────────┤
+  │               │ We lose one API     │ No prices, so nobody can bet      │
+  │ If it fails   │ instance, and the   │ until it recovers. That uses up   │
+  │               │ others continue     │ our ~7.5 minutes of downtime per  │
+  │               │                     │ month                             │
+  ├───────────────┼─────────────────────┼───────────────────────────────────┤
+  │ At 10× load   │ Grows with the API  │ 120,000 reads/s, around the limit │
+  │               │ instances           │  of one node                      │
+  ├───────────────┼─────────────────────┼───────────────────────────────────┤
+  │               │ Instances may       │                                   │
+  │ Consistency   │ briefly disagree on │ All instances see the same price  │
+  │               │  a price            │                                   │
+  ├───────────────┼─────────────────────┼───────────────────────────────────┤
+  │ Provider      │ One per API         │ One or two                        │
+  │ connections   │ instance (~20)      │                                   │
+  ├───────────────┼─────────────────────┼───────────────────────────────────┤
+  │ Starting an   │ Must load all       │                                   │
+  │ instance      │ prices before       │ Ready immediately                 │
+  │               │ taking bets         │                                   │
+  └───────────────┴─────────────────────┴───────────────────────────────────┘
+
+  With only ~1 MB of data, Redis would add a critical dependency without solving
+  a capacity problem.
+
+  What could change this is a provider limit on connections. Even then, I'd add
+  a small odds receiver (two copies) that forwards prices to the API instances,
+  and still check prices in memory. I wouldn't build it until we know the limit
+  exists.
+
+  2. One PostgreSQL or shards?
+
+  There are 8 PostgreSQL databases, and each one is a shard. The graph drew them
+  as a single cylinder.
+
+  - Shard: a separate database with the same tables as the others, holding 1/8
+    of the users. A bet only touches its user's shard.
+  - Primary and standbys: the 3 servers inside each shard. The primary takes the
+    writes, and the 2 standbys are copies for balance reads and failover.
+  - Total: 8 shards × 3 servers = 24 database servers.
+  - Exception: market results don't belong to a user, so they are copied to all
+    8 shards.
+
+  In docs/architecture.md, I added this definition at the top and drew the
+  shards separately. I haven't rendered the updated diagram.
+
+  Those 24 servers are probably our largest cost, and the 8 comes from my
+  untested estimate of 20,000 row writes/s per shard. If a load test shows a
+  shard can handle more, we could use fewer.
+
+  Do you agree with keeping prices in memory? If so, I'll write it up as a
+  decision record with this math, then start on the withdrawal flow.
+
+✻ Worked for 1m 6s · done 1:34 p. m.
+
+❯ The math makes sense. What do you mean with the withdrawal flow?              
+
+⏺ Agreed on prices, so I'm writing that decision record first. Then I'll explain
+  the withdrawal flow.
+
+⏺ Bash(cd /Users/fabian/Repositorios/draftea-dsa; mkdir -p docs/decisions; cat >
+      docs/decisions/001-prices-in-memory.md <<'EOF'
+      # 001. Keep prices in the API's memory…)
+  ⎿       404 docs/decisions/001-prices-in-memory.md
+     | 4 | **Bets accepted while a market closes** | Settlement must not fi
+     nish before in-flight placements commit |
+     … +5 lines (ctrl+o to expand)
+  ⎿  Created docs/decisions/001-prices-in-memory.md +41
+       1 +# 001. Keep prices in the API's memory                         
+       2 +                                                               
+       3 +**Status:** accepted                                           
+       4 +                                                               
+       5 +## Context                                                     
+       6 +                                                               
+       7 +Every bet is checked against the current price. The odds provid
+         +er is external and prices change many times per second, while p
+         +lacement must reach 99.95% availability and p99 under 400 ms. C
+         +alling the provider on every bet would tie our availability to 
+         +theirs, so we keep our own copy of the prices. The question is 
+         +where.                                                         
+       8 +                                                               
+       9 +Figures marked *(est.)* are ours; the rest come from the brief.
+      10 +                                                               
+      11 +| | Math | Result |                                            
+      12 +|---|---|---|                                                  
+      13 +| Prices to hold | 300 matches *(est.)* × 4 markets *(est.)* × 
+         +3 selections *(est.)* = 3,600, rounded up to 5,000 for other sp
+         +orts | ~1 MB at 200 bytes each *(est.)* |                      
+      14 +| Price updates | 100 live matches *(est.)* × 4 markets × 10 ch
+         +anges/s *(est.)* | 4,000/s, ~0.8 MB/s |                        
+      15 +| Price checks | One per bet, at the burst | 12,000/s |        
+      16 +                                                               
+      17 +## Options                                                     
+      18 +                                                               
+      19 +| | In memory | Redis |                                        
+      20 +|---|---|---|                                                  
+      21 +| **Load** | 4,000 updates/s to each of ~20 API instances *(est
+         +.)*, ~16 MB/s in total | 16,000 operations/s; one node typicall
+         +y handles ~100,000 |                                           
+      22 +| **Added latency** | None | ~1 ms |                           
+      23 +| **If it fails** | One API instance is lost; the others contin
+         +ue | No bets can be placed until it recovers |                 
+      24 +| **At 10× load** | Grows with the API instances | 120,000 read
+         +s/s, around the limit of one node |                            
+      25 +| **Consistency** | Instances may briefly disagree | All instan
+         +ces see the same price |                                       
+      26 +| **Provider connections** | One per API instance | One or two 
+         +|                                                              
+      27 +                                                               
+      28 +## Choice                                                      
+      29 +                                                               
+      30 +**In memory.** Both options handle the load, so capacity and la
+         +tency do not decide it. With ~1 MB of data, Redis would add a d
+         +ependency that can stop all betting, without solving a capacity
+         + problem.                                                      
+      31 +                                                               
+      32 +## What we give up                                             
+      33 +                                                               
+      34 +- Two instances may briefly hold different prices, so one may a
+         +ccept a price the other would reject.                          
+      35 +- A new instance must load all prices before it takes bets.    
+      36 +- Each API instance needs its own connection to the odds provid
+         +er.                                                            
+      37 +                                                               
+      38 +## What would change our mind                                  
+      39 +                                                               
+      40 +- **The provider limits connections.** We would add a small odd
+         +s receiver (two copies) that forwards prices to the API instanc
+         +es. Prices would still be checked in memory.                   
+     … +1 line (ctrl+o to expand)
+  ⎿  Updated docs/architecture.md +1 -1
+      206  | 3 | **The withdrawal flow is not drawn yet** | It is one of
+           the easiest places to pay twice |
+      207  | 4 | **Bets accepted while a market closes** | Settlement mus
+           t not finish before in-flight placements commit |
+      208  | 5 | **Balance reads from standbys (P)** | Copies may lag mor
+           e than 1 s during a burst |
+      209 -| 6 | **Direct odds feed to every API instance (P)** | The pro
+          -vider may limit connections, or instances may briefly disagree
+          - on a price |                                                 
+      209 +| 6 | **Direct odds feed to every API instance** | The provide
+          +r may limit connections, or instances may briefly disagree on 
+          +a price. See [decision 001](decisions/001-prices-in-memory.md)
+          + |                                                            
+
+⏺ By "withdrawal flow" I mean the steps from a user asking to withdraw money
+  until the payment provider confirms it was paid, including what we do when a
+  step fails. The draft has the ledger entries for it, but not the sequence, as
+  it does for placement and settlement.
+
+  It needs its own design because the payment happens outside our database. A
+  bet is one transaction: it all happens or none of it does. A withdrawal can't
+  work that way, because we can't undo a transfer the provider has already made.
+
+  The flow I'd propose
+
+  Example: the user has 300 and withdraws 100.
+
+  ┌───────────┬──────────────────────────────────────┬───────────┬──────────┐
+  │   Step    │             What happens             │ Available │ Reserved │
+  ├───────────┼──────────────────────────────────────┼───────────┼──────────┤
+  │ 1.        │ We reserve the money and reply to    │ 200       │ 100      │
+  │ Requested │ the user                             │           │          │
+  ├───────────┼──────────────────────────────────────┼───────────┼──────────┤
+  │ 2.        │ We check that the balance isn't      │           │          │
+  │ Sending   │ negative, save "sending", and only   │ 200       │ 100      │
+  │           │ then call the provider               │           │          │
+  ├───────────┼──────────────────────────────────────┼───────────┼──────────┤
+  │ 3a. Paid  │ The provider confirms, and the money │ 200       │ 0        │
+  │           │  leaves                              │           │          │
+  ├───────────┼──────────────────────────────────────┼───────────┼──────────┤
+  │ 3b.       │ The provider rejects it, and the     │ 300       │ 0        │
+  │ Failed    │ money goes back                      │           │          │
+  └───────────┴──────────────────────────────────────┴───────────┴──────────┘
+
+  Where it can go wrong
+
+  ┌─────────────────┬───────────────────┬──────────────────────────────────┐
+  │     Problem     │       Risk        │         Proposed answer          │
+  ├─────────────────┼───────────────────┼──────────────────────────────────┤
+  │ The provider    │ It may have paid. │ Retry with the same withdrawal   │
+  │ doesn't answer  │  If we send a new │ ID, so the provider recognises   │
+  │ in time         │  payment, we pay  │ it. Keep the money reserved      │
+  │                 │ twice             │ until we know the result         │
+  ├─────────────────┼───────────────────┼──────────────────────────────────┤
+  │ We crash around │ We don't know     │ "Sending" was saved first, so we │
+  │  the provider   │ whether the       │  treat it like a timeout         │
+  │ call            │ request was sent  │                                  │
+  ├─────────────────┼───────────────────┼──────────────────────────────────┤
+  │                 │                   │ Only a withdrawal in "sending"   │
+  │ The provider    │ We record the     │ can become paid or failed, so    │
+  │ confirms twice  │ payment twice     │ the second confirmation does     │
+  │                 │                   │ nothing                          │
+  ├─────────────────┼───────────────────┼──────────────────────────────────┤
+  │ A correction    │ Money leaves      │ Before step 2, we hold the       │
+  │ makes the       │ while the user    │ withdrawal. After it, we can't   │
+  │ balance         │ owes us           │ stop it                          │
+  │ negative        │                   │                                  │
+  └─────────────────┴───────────────────┴──────────────────────────────────┘
+
+  This relies on the provider recognising a repeated withdrawal ID. If it
+  doesn't, we can't safely retry after a timeout: we'd have to ask the provider
+  for the payment's status, or wait for its confirmation. The brief doesn't say
+  which applies, so I'd add it to the assumptions as a question for Draftea.
+
+  In the draft, this means a new withdrawal table, a process that sends the
+  payouts, and one sequence diagram.
+
+  I also saved the prices decision in docs/decisions/001-prices-in-memory.md.
+
+  Do you agree with these steps, and with assuming the provider recognises a
+  repeated ID? If so, I'll add the flow to the draft.
+
+✻ Churned for 25s · done 1:37 p. m.
+
+❯ Looks good to me                                                              
+
+⏺ Bash(cd /Users/fabian/Repositorios/draftea-dsa; cat >
+      /private/tmp/claude-501/s/040426648559/scratchpad/edit2.py <<'EOF'
+      def apply(p, edits):…)
+  ⎿  ## Containers
+
+     ```mermaid
+     … +126 lines (ctrl+o to expand)
+  ⎿  Updated docs/architecture.md +46 -4
+      38      api["API<br/>prices held in memory"]
+      39      receiver["Results receiver"]
+      40      worker["Settlement workers"]
+      41 +    payout["Payout worker"]                                    
+      42      publisher["Event publisher"]
+      43      jobs["Scheduled jobs<br/>reconcile, snapshot, archive"]
+      44      subgraph db["PostgreSQL: 8 separate databases, users split
+          between them"]
+     ...
+      53 
+      54    player --> api
+      55    odds --> api
+      55 -  payments <--> api                                            
+      56 +  payments -->|"deposit and payout confirmations"| api         
+      57    results --> receiver
+      58    api -->|"only the user's shard: writes to primary, balance re
+          ads from standbys"| db
+      59    receiver -->|"saves result on all 8 shards"| db
+      60    worker --> db
+      61 +  payout --> db                                                
+      62 +  payout -->|"payouts"| payments                               
+      63    publisher -->|"reads unsent events"| db
+      64    publisher --> kafka
+      65    kafka --> teams
+     ...
+      72  | **API** | Placement, deposits, withdrawals, balance reads | O
+          ther instances take over |
+      73  | **Results receiver** | Saves each result on all 8 shards, the
+          n acknowledges it | The provider sends the result again |
+      74  | **Settlement workers (P)** | Settle bets in batches, shard by
+           shard | Another worker continues with the bets left |
+      75 +| **Payout worker** | Sends withdrawals to the payment provider
+         + | Another copy continues; unfinished withdrawals are retried w
+         +ith the same ID |                                              
+      76  | **Event publisher** | Sends saved events to Kafka (P) | Event
+          s wait in the database; none are lost |
+      77  | **PostgreSQL shard** | Source of truth for its users | A stan
+          dby takes over; 1/8 of users cannot bet meanwhile |
+      78 
+     ...
+      88  | `ledger_entry` | Append-only. Amount, reason, reference, posi
+          tion within the wallet, resulting balance |
+      89  | `bet` | Stake, odds, list of selections, `settled_version`, a
+          nd status: open, won, lost, voided or cancelled. Unique by user
+           and request key |
+      90  | `market` | Latest result and its version, and when the first
+          result closed it. Copied on every shard |
+      91 +| `withdrawal` | Amount and status: requested, sending, paid or
+         + failed. Unique by user and request key |                      
+      92  | `outbox` | Events waiting to be published |
+      93 
+      94  The ledger is the source of truth. `wallet` is a running total,
+           updated in the same transaction. Both sides of every movement
+          are recorded and must sum to zero:
+     ...
+      166 
+      167  **Voided and cancelled are different states.** Voided is an ou
+           tcome from the results provider, so a correction can change it
+           . Cancelled means the bet should never have been accepted, so
+           no later result can make it win.
+      168 
+      164 -**Withdrawals during a correction.** A withdrawal not yet sent
+          - to the payment provider is held while the available balance i
+          -s negative. Both operations lock the wallet row, so they canno
+          -t cross. Once sent, we assume it cannot be stopped. Whether to
+          - cancel a held withdrawal to cover the debt is a business and 
+          -regulatory decision.                                          
+      169 +**Withdrawals during a correction.** A withdrawal still in "re
+          +quested" is held while the available balance is negative. Once
+          + it is "sending", we assume it cannot be stopped. The correcti
+          +on and the payout worker both lock the wallet row, so one alwa
+          +ys sees the other's result. Whether to cancel a held withdrawa
+          +l to cover the debt is a business and regulatory decision.    
+     … +62 lines (ctrl+o to expand)
+  ⎿  Updated docs/assumptions.md +1 -1
+      11  | 5 | **Conflict:** the burst follows a goal, when markets are
+          usually suspended | Reject immediately if suspended, with no li
+          ve-bet delay. Size for all 12,000/s being accepted. **Accepted
+          risk:** bets placed between the goal and the suspension message
+          . | Is 12,000/s attempts or accepted bets? Is a delay required?
+           |
+      12  | 6 | **Gap:** the settlement target is per market, but a final
+           whistle resolves several | Size for 2M bets *(est.)* settling
+          during a goal burst. Placement has priority. The clock starts w
+          hen we receive the result. | How many markets resolve together?
+           |
+      13  | 7 | **Gap:** no recovery target behind "never lost" | One reg
+          ion, three zones; losing a zone loses no data. Surviving a full
+           region outage is out of scope for now. | Which failures must w
+          e survive? |
+      14 -| 8 | **Gap:** withdrawal states and failures are missing | Res
+         -erve on request, send to the provider, then mark paid or releas
+         -e. If the outcome is unknown, keep it reserved until the provid
+         -er confirms. | How does the provider report payout results? |  
+      14 +| 8 | **Gap:** withdrawal states and failures are missing | Res
+         +erve on request, send to the provider, then mark paid or releas
+         +e. If the outcome is unknown, keep it reserved and retry with t
+         +he same ID. The provider must recognise a repeated ID and pay o
+         +nly once. | Does the provider recognise a repeated ID? How does
+         + it report payout results? |                                   
+      15  | 9 | **Gap:** no freshness rule for 240,000 balance reads/s |
+          Displayed balances may be 1 s old. Placement always checks the
+          real balance. | Is 1 s acceptable? |
+      16  | 10 | **Conflict:** 5-year immutable records against personal
+          data deletion | The ledger holds only an opaque user ID. Keep 9
+          0 days in the database and 5 years in write-once storage. | Whi
+          ch regulator and report format apply? |
+      17 
+
+⏺ The withdrawal flow is now in docs/architecture.md, with a sequence diagram, a
+  table of failure cases, the withdrawal table and a payout worker that sends
+  the payments. I haven't rendered the diagrams.
+
+  I settled three details while writing it:
+
+  - Same withdrawal requested twice: the request key works as it does for bets,
+    so we return the original withdrawal and don't create a second one.
+  - No answer for too long, or contradictory answers: for example, the provider
+    says "failed" and later "paid". We alert on-call, and no money moves
+    automatically.
+  - Module ownership: a new payments module owns withdrawals, but wallet is
+    still the only module that moves money.
+
+  In docs/assumptions.md, #8 now says the provider must recognise a repeated
+  withdrawal ID and pay only once, with a matching question for Draftea. It's
+  also weak spot #3, because without it a retry could pay twice.
+
+  A gap I found: repeated deposits
+
+  The brief says the payment provider sometimes sends the same deposit
+  confirmation twice. The draft never says how we handle that, so as written we 
+  could credit a deposit twice. I missed this when I checked the draft against
+  the nine questions, because none of them asks about it directly.
+
+  The fix is small:
+  1. Add a deposit table where the provider's payment ID is unique.
+  2. Save the deposit and credit the wallet in the same transaction.
+  3. If the ID already exists with the same details, acknowledge it and change
+     nothing. If the user or amount is different, alert on-call.
+
+  This assumes the provider sends the same payment ID each time, which would be
+  another question for Draftea.
+
+  After that, I'd move on to the event catalog (question 6), the largest piece
+  still missing.
+
+  Do you agree with the deposit fix? If so, I'll add it and then propose the
+  list of events.
+
+✻ Baked for 34s · done 1:40 p. m.
+
+❯ LGTM                                                                          
+
+⏺ Bash(cd /Users/fabian/Repositorios/draftea-dsa; cat >
+      /private/tmp/claude-501/s/040426648559/scratchpad/edit3.py <<'EOF'
+      def apply(p, edits):…)
+  ⎿  docs/architecture.md:23:  payments <-->|"deposit confirmations, payout
+     s"| system
+     docs/architecture.md:56:  payments -->|"deposit and payout confirmatio
+     … +16 lines (ctrl+o to expand)
+  ⎿  Updated docs/architecture.md +13 -1
+      88  | `ledger_entry` | Append-only. Amount, reason, reference, posi
+          tion within the wallet, resulting balance |
+      89  | `bet` | Stake, odds, list of selections, `settled_version`, a
+          nd status: open, won, lost, voided or cancelled. Unique by user
+           and request key |
+      90  | `market` | Latest result and its version, and when the first
+          result closed it. Copied on every shard |
+      91 +| `deposit` | Amount, and the provider's payment ID, which is u
+         +nique |                                                        
+      92  | `withdrawal` | Amount and status: requested, sending, paid or
+           failed. Unique by user and request key |
+      93  | `outbox` | Events waiting to be published |
+      94 
+     ...
+      169 
+      170  **Withdrawals during a correction.** A withdrawal still in "re
+           quested" is held while the available balance is negative. Once
+            it is "sending", we assume it cannot be stopped. The correcti
+           on and the payout worker both lock the wallet row, so one alwa
+           ys sees the other's result. Whether to cancel a held withdrawa
+           l to cover the debt is a business and regulatory decision.
+      171 
+      172 +## Deposit                                                    
+      173 +                                                              
+      174 +The payment provider may send the same confirmation more than 
+          +once. We save the deposit and credit the wallet in one transac
+          +tion, and only then acknowledge it.                           
+      175 +                                                              
+      176 +| Case | What happens |                                       
+      177 +|---|---|                                                     
+      178 +| New payment ID | Deposit saved and wallet credited |        
+      179 +| Same payment ID, same details | Acknowledged, and nothing ch
+          +anges |                                                       
+      180 +| Same payment ID, different amount | Alert on-call; no money 
+          +moves |                                                       
+      181 +| Same payment ID, different user | The user may be on another
+          + shard, where the ID looks new. The reconcile job finds it by 
+          +comparing our deposits with the provider's records |          
+      182 +                                                              
+      183  ## Withdrawal
+      184 
+      185  The payment happens outside our database, so it cannot be part
+            of our transaction. We save "sending" before calling the prov
+           ider, and every retry uses the same withdrawal ID.
+     ...
+      242  |---|---|---|
+      243  | `wallet` | `wallet`, `ledger_entry` | The only module that m
+           oves money |
+      244  | `betting` | `bet` | Calls `wallet` inside its own transactio
+           n |
+      233 -| `payments` | `withdrawal` | Calls `wallet` to reserve, pay o
+          -r release money |                                             
+      245 +| `payments` | `deposit`, `withdrawal` | Calls `wallet` to cre
+          +dit, reserve, pay or release money |                          
+      246  | `settlement` | `market` | Calls `betting` and `wallet`, batc
+           h by batch |
+      247  | `platform` | `outbox`, shard routing | Contains no business
+           rules |
+      248  | `adapters` | Odds, results and payments | Translates externa
+           l formats, so a provider can be replaced |
+  ⎿  Updated docs/assumptions.md +1
+      30  ## Smaller defaults
+      31 
+      32  - **Second country:** one currency per wallet, integer minor un
+          its, no conversion.
+      33 +- **Repeated deposits:** we assume the provider sends the same 
+         +payment ID each time, and credit each ID once. We would ask the
+         +m to confirm it.                                               
+      34  - **Risk:** reacts to events afterwards; placement enforces onl
+          y stake and payout limits.
+      35  - **Markets that never resolve:** alert on-call when overdue; b
+          ets stay open until the provider sends a result or a void.
+      36  - **Out of scope:** operator tools, tax on winnings and bonus m
+          oney. The bonuses team still receives events.
+
+⏺ The deposit fix is in both documents, with one correction to what I told you.
+  I said a repeated payment ID with a different user would alert on-call, but
+  that user may be on another shard, where the ID looks new. We'd credit it, and
+  only the reconcile job would catch it later, by comparing our deposits with
+  the provider's records. A different amount for the same user is still caught
+  immediately.
+
+  Proposed events (question 6)
+
+  ┌──────────────────────┬────────────────────┬─────────────────────────────┐
+  │        Event         │        When        │   Main data, besides the    │
+  │                      │                    │        common fields        │
+  ├──────────────────────┼────────────────────┼─────────────────────────────┤
+  │ bet.placed           │ Bet accepted       │ Bet ID, selections, odds,   │
+  │                      │                    │ stake                       │
+  ├──────────────────────┼────────────────────┼─────────────────────────────┤
+  │                      │ First result       │ Outcome (won, lost or       │
+  │ bet.settled          │ applied            │ voided), amount paid,       │
+  │                      │                    │ result version              │
+  ├──────────────────────┼────────────────────┼─────────────────────────────┤
+  │                      │ A later result     │ Old and new outcome, old    │
+  │ bet.corrected        │ changed the        │ and new amount, result      │
+  │                      │ outcome            │ version                     │
+  ├──────────────────────┼────────────────────┼─────────────────────────────┤
+  │ bet.cancelled        │ Bet arrived after  │ Stake refunded, reason      │
+  │                      │ the result         │                             │
+  ├──────────────────────┼────────────────────┼─────────────────────────────┤
+  │ deposit.credited     │ Deposit credited   │ Amount, payment ID          │
+  ├──────────────────────┼────────────────────┼─────────────────────────────┤
+  │ withdrawal.requested │ Money reserved     │ Withdrawal ID, amount       │
+  ├──────────────────────┼────────────────────┼─────────────────────────────┤
+  │ withdrawal.paid      │ Provider confirmed │ Withdrawal ID, amount       │
+  ├──────────────────────┼────────────────────┼─────────────────────────────┤
+  │ withdrawal.failed    │ Money returned     │ Withdrawal ID, amount,      │
+  │                      │                    │ reason                      │
+  └──────────────────────┴────────────────────┴─────────────────────────────┘
+
+  Common fields: event ID, type, schema version, time, opaque user ID, sequence
+  number for that user, currency and resulting balance.
+
+  What other teams can rely on
+
+  ┌────────────┬────────────────────────────────────────────────────────────┐
+  │   Topic    │                         Guarantee                          │
+  ├────────────┼────────────────────────────────────────────────────────────┤
+  │ Delivery   │ At least once. Repeats have the same event ID, so          │
+  │            │ consumers must ignore IDs they have already processed      │
+  ├────────────┼────────────────────────────────────────────────────────────┤
+  │ Order      │ In order per user, with no order between users. The        │
+  │            │ sequence number shows repeats and gaps                     │
+  ├────────────┼────────────────────────────────────────────────────────────┤
+  │ Truth      │ An event is sent only if the money movement was saved      │
+  ├────────────┼────────────────────────────────────────────────────────────┤
+  │ Replay     │ 7 days in Kafka (my default); older history comes from the │
+  │            │  archive                                                   │
+  ├────────────┼────────────────────────────────────────────────────────────┤
+  │ Schema     │ We only add optional fields. A breaking change becomes a   │
+  │ changes    │ new version, published alongside the old one for 90 days   │
+  │            │ (my default)                                               │
+  └────────────┴────────────────────────────────────────────────────────────┘
+
+  Size: up to ~44,000 events/s when a goal burst and settlement overlap (12,000
+  placed + ~31,700 settled). At ~500 bytes each (est.), that is ~22 MB/s, so
+  plain JSON is enough.
+
+  Choices to challenge
+
+  1. Separate bet.corrected event. If we sent a second bet.settled, a team could
+     treat it as a second win and, for example, grant a bonus twice.
+  2. One Kafka topic for everything. Kafka only keeps order within a topic
+     partition, so separate bet and withdrawal topics would lose the order per
+     user. The cost is that every team reads all events and ignores those it
+     doesn't need.
+  3. No bet.rejected event. No money moves, so nothing is saved. If risk or
+     analytics need rejections, they can come from logs, without these
+     guarantees.
+
+  This also affects the shards. Numbering every event means a lost bet must also
+  update the wallet row, even though the available balance doesn't change. My
+  20,000 writes/s estimate seems to count that only for winners. Including
+  losers adds ~2,400/s, so about 22,400/s per shard at the peak.
+
+  Do you agree with the event list and these three choices? If so, I'll write
+  them up in docs/data-and-events.md with the schemas, and update the shard
+  estimate.
+
+✻ Sautéed for 41s · done 1:42 p. m.
+
+❯ My concern about events is the order. To me its cleaner to have separate      
+  topics (bet, withdraws, deposits), and I don't see a clear gain for the other 
+  teams to receive that in order.                                               
+
+⏺ You're right, and I agree with separate topics. I couldn't name a team that
+  needs bets, deposits and withdrawals in one strict order, so I'm writing the
+  events up that way.
+
+⏺ Bash(cd /Users/fabian/Repositorios/draftea-dsa; cat > docs/data-and-events.md
+      <<'EOF'
+      # Data and events…)
+  ⎿  json ok
+         2011 docs/architecture.md
+          714 docs/assumptions.md
+     … +23 lines (ctrl+o to expand)
+  ⎿  Created docs/data-and-events.md +87
+       1 +# Data and events                                              
+       2 +                                                               
+       3 +> **Draft.** Only the events are covered so far. Stores, access
+         + patterns and the consistency model are still to be written. Fi
+         +gures marked *(est.)* are ours.                                
+       4 +                                                               
+       5 +## Events                                                      
+       6 +                                                               
+       7 +Each event is saved in the `outbox` table in the same transacti
+         +on as the change it describes, and then sent to Kafka. An event
+         + is therefore sent only if the change was saved.               
+       8 +                                                               
+       9 +### Topics                                                     
+      10 +                                                               
+      11 +| Topic | Events |                                             
+      12 +|---|---|                                                      
+      13 +| `bets` | `bet.placed`, `bet.settled`, `bet.corrected`, `bet.c
+         +ancelled` |                                                    
+      14 +| `deposits` | `deposit.credited` |                            
+      15 +| `withdrawals` | `withdrawal.requested`, `withdrawal.paid`, `w
+         +ithdrawal.failed` |                                            
+      16 +                                                               
+      17 +All topics are partitioned by user ID.                         
+      18 +                                                               
+      19 +**Why separate topics:** teams read only what they need, access
+         + can be granted per topic, and a burst of bets does not delay a
+         + withdrawal notification. **What we give up:** there is no deli
+         +very order between topics. We found no team that needs it. A te
+         +am that combines topics can use `wallet_version` to order balan
+         +ce changes.                                                    
+      20 +                                                               
+      21 +### Catalog                                                    
+      22 +                                                               
+      23 +| Event | Sent when | Fields, besides the common ones |        
+      24 +|---|---|---|                                                  
+      25 +| `bet.placed` | A bet is accepted | `bet_id`, `selections` (li
+         +st of market, selection and odds), `stake` |                   
+      26 +| `bet.settled` | The first result is applied | `bet_id`, `outc
+         +ome` (won, lost, voided), `credited`, `result_version` |       
+      27 +| `bet.corrected` | A later result changes the outcome | `bet_i
+         +d`, `old_outcome`, `new_outcome`, `old_credited`, `new_credited
+         +`, `result_version` |                                          
+      28 +| `bet.cancelled` | The bet was accepted after we received the 
+         +result | `bet_id`, `refunded`, `reason` |                      
+      29 +| `deposit.credited` | A deposit is credited | `deposit_id`, `p
+         +rovider_payment_id`, `amount` |                                
+      30 +| `withdrawal.requested` | The money is reserved | `withdrawal_
+         +id`, `amount` |                                                
+      31 +| `withdrawal.paid` | The provider confirms the payment | `with
+         +drawal_id`, `amount` |                                         
+      32 +| `withdrawal.failed` | The provider rejects it and the money i
+         +s returned | `withdrawal_id`, `amount`, `reason` |             
+      33 +                                                               
+      34 +- **Corrections have their own event.** With a second `bet.sett
+         +led`, a team could count the same bet as two wins.             
+      35 +- **A new result version with the same outcome sends nothing**,
+         + because nothing changed for the user.                         
+      36 +- **Rejected bets have no event**, because no money moves and n
+         +othing is saved. They can be read from logs, without these guar
+         +antees.                                                        
+      37 +                                                               
+      38 +### Common fields                                              
+      39 +                                                               
+      40 +| Field | Meaning |                                            
+     … +47 lines (ctrl+o to expand)
+  ⎿  Updated docs/architecture.md +3 -3
+      76  | **Event publisher** | Sends saved events to Kafka (P) | Event
+          s wait in the database; none are lost |
+      77  | **PostgreSQL shard** | Source of truth for its users | A stan
+          dby takes over; 1/8 of users cannot bet meanwhile |
+      78 
+      79 -Kafka only carries outgoing events. If it fails, betting and se
+         -ttlement continue.                                             
+      79 +Kafka only carries outgoing events, in three topics: bets, depo
+         +sits and withdrawals (see [data-and-events.md](data-and-events.
+         +md)). If it fails, betting and settlement continue.            
+      80 
+      81  Users map to 256 logical groups spread over the 8 shards, so ad
+          ding a shard moves whole groups.
+      82 
+     ...
+      84 
+      85  | Table | Key points |
+      86  |---|---|
+      87 -| `wallet` | One row per user: `available`, `reserved`, `curren
+         -cy`, `version` |                                               
+      88 -| `ledger_entry` | Append-only. Amount, reason, reference, posi
+         -tion within the wallet, resulting balance |                    
+      87 +| `wallet` | One row per user: `available`, `reserved`, `curren
+         +cy`, and `version`, which increases with every change |        
+      88 +| `ledger_entry` | Append-only. Amount, reason, reference. Entr
+         +ies that change the user's wallet also store its new `version` 
+         +and balance, which gives their order |                         
+      89  | `bet` | Stake, odds, list of selections, `settled_version`, a
+          nd status: open, won, lost, voided or cancelled. Unique by user
+           and request key |
+      90  | `market` | Latest result and its version, and when the first
+          result closed it. Copied on every shard |
+      91  | `deposit` | Amount, and the provider's payment ID, which is u
+          nique |
+
+⏺ I agree, and the events are now written with three topics in
+  docs/data-and-events.md: bets, deposits and withdrawals.
+
+  What separate topics change
+
+  ┌──────────┬──────────────────────────────────────────────────────────────┐
+  │          │                            Effect                            │
+  ├──────────┼──────────────────────────────────────────────────────────────┤
+  │ Order we │ Events of the same bet or withdrawal arrive in order, so     │
+  │  keep    │ bet.settled never comes before its bet.placed                │
+  ├──────────┼──────────────────────────────────────────────────────────────┤
+  │ Order we │ None between topics, or between different bets. For example, │
+  │  give up │  a team may see withdrawal.requested before the              │
+  │          │ deposit.credited that funded it                              │
+  ├──────────┼──────────────────────────────────────────────────────────────┤
+  │ Extra    │ A goal burst on bets doesn't delay "your withdrawal was      │
+  │ gain     │ paid" notifications                                          │
+  └──────────┴──────────────────────────────────────────────────────────────┘
+
+  Two common fields cover what's left: available_after and wallet_version, a
+  number that increases with every wallet change. A team combining topics knows
+  that the highest wallet_version has the latest balance. The regulator doesn't
+  depend on topic order either, because the ledger stores the same number.
+
+  Your change also makes the design cheaper. Without one sequence across all
+  events, a lost bet no longer needs to update the wallet row. That removes the
+  extra ~2,400 writes/s, so the estimate stays at ~20,000/s per shard. Lost bets
+  therefore leave out those two fields, since the stake already left the
+  balance at placement.
+
+  You didn't object to the rest, so I kept it as proposed: the event list, a
+  separate bet.corrected, and no event for rejected bets. The 7-day replay and
+  the 90-day overlap for schema changes are marked as provisional.
+
+  Next step
+
+  Question 6 is now answered in the draft. I'd take bets accepted while a market
+  closes next (weak spot #4), because it can leave a bet unsettled:
+
+  1. A bet checks the market, sees it open, and hasn't committed yet.
+  2. The result arrives, and the workers settle every bet they can see.
+  3. The bet commits after the workers have finished, so nobody settles it.
+
+  Shall I propose a fix for that one?
+
+✻ Worked for 48s · done 1:48 p. m.
+
+※ recap: We're designing Draftea's wallet and bet settlement system, and the draft now covers withdrawals, repeated deposits and events in three separate topics. Next, confirm whether I should propose a fix for bets accepted while a market is closing. (turn off recaps in /config)
+
+❯ Shouldn't the market be the last check before commiting?                      
+⏺ Yes, last is the best place for it, but that alone only makes the gap smaller.
+  The result can still arrive between the check and the commit:
+
+  ┌──────┬─────────────────────────┬───────────────────────────────────────┐
+  │ Time │           Bet           │                Result                 │
+  ├──────┼─────────────────────────┼───────────────────────────────────────┤
+  │ 1    │ Checks the market: open │                                       │
+  ├──────┼─────────────────────────┼───────────────────────────────────────┤
+  │ 2    │                         │ Closes the market and commits         │
+  ├──────┼─────────────────────────┼───────────────────────────────────────┤
+  │ 3    │                         │ Workers settle every bet they can see │
+  ├──────┼─────────────────────────┼───────────────────────────────────────┤
+  │ 4    │ Commits                 │ Nobody settles this bet in that pass  │
+  └──────┴─────────────────────────┴───────────────────────────────────────┘
+
+  The fix: your last check, plus a lock
+
+  1. The bet takes a shared lock on the market, then checks that it's open and
+     commits. Many bets can hold this lock at once, so they don't wait for each
+     other.
+  2. The result takes an exclusive lock to close the market. It waits for bets
+     that already hold the lock to commit, and any new bets wait until the
+     market is closed.
+
+  That leaves only two cases:
+
+  ┌───────────────────┬─────────────────────────────────────────────────────┐
+  │ Who gets the lock │                    What happens                     │
+  │       first       │                                                     │
+  ├───────────────────┼─────────────────────────────────────────────────────┤
+  │ The bet           │ It commits before the market closes, so the workers │
+  │                   │  see it and settle it                               │
+  ├───────────────────┼─────────────────────────────────────────────────────┤
+  │ The result        │ The bet then sees the market closed and is rejected │
+  └───────────────────┴─────────────────────────────────────────────────────┘
+
+  Checking last also helps here. The bet may have to wait for the user's wallet
+  row, and this way it doesn't hold the market lock during that wait.
+
+  What it costs
+
+  - Closing a market waits for bets in progress, normally a few milliseconds. A
+    stuck bet would delay it, so placement transactions need a short time limit.
+  - Every bet takes one more lock. At the burst that is 12,000 / 8 = 1,500/s per
+    shard, possibly all on one market. I'd use PostgreSQL advisory locks, which
+    live in memory and don't write to the market row. We should include this in
+    the load test.
+
+  As a safety net, workers also keep looking for closed markets with unsettled
+  bets. If one ever slipped through, it would be settled late, not lost.
+
+  We still need the "cancelled" state. The result is saved on each shard
+  separately, so for a moment a bet can be accepted on a shard that hasn't
+  received it yet. That bet is cancelled and refunded, as we agreed.
+
+  Do you agree with moving the check to the end and adding the lock? If so, I'll
+  update the placement and settlement diagrams and remove weak spot #4.
+
+✻ Worked for 23s · done 2:08 p. m.
+
+❯ one concern about this: adding locks (even though correct) and complexity,    
+  and this scenario (based on our P99 400ms) means that we're tackling bets     
+  that are placed in really specific moments (just before a goal, just before a 
+  match ends). Does it worth it? Based on the traffic, how many requests we     
+  can assume it'll fall in this window?                                         
+
+⏺ You're right to question it. I'll run the numbers against the draft, then
+  apply the result.
+
+⏺ Bash(cd /Users/fabian/Repositorios/draftea-dsa; python3 - <<'EOF'
+      # rate per market if all live, over 90 min; settle speed per shard from 2M
+      bets/60s*95%…)
+  ⎿  top rate/s 92.59 settle s/shard 15.79 {0.005: 0.463, 0.4: 37.037} per
+     week {0.005: 18.5, 0.4: 1481.5}
+     medium rate/s 9.26 settle s/shard 1.58 {0.005: 0.0463, 0.4: 3.7037} pe
+     … +79 lines (ctrl+o to expand)
+  ⎿  Updated docs/architecture.md +7 -4
+      125    else Price in memory is suspended, stale or worse
+      126      A-->>P: Rejected, with current price if any
+      127    else Price equal or better
+      128 -    A->>D: Check market is open                               
+      128      A->>D: Take stake if available >= stake
+      129      A->>D: Insert bet, ledger entries and event
+      130 +    A->>D: Check market is open, as the last step             
+      131      A->>D: Commit
+      132      A-->>P: Bet accepted, new balance
+      133    end
+      134  ```
+      135 
+      136  - **Two bets at once:** the second waits for the wallet row, t
+           hen checks the new balance. If the money is not there, its tra
+           nsaction is rolled back and the bet is rejected.
+      137 +- **Market closed at the last check:** the transaction is roll
+          +ed back and the bet is rejected.                              
+      138  - **Retry after the first request finished:** we return the or
+           iginal bet, even if the price has moved since.
+      139  - **Retry while the first is still running:** rejected as "alr
+           eady in progress", like a double tap. It is never reported as
+           a price rejection, because the user might then bet again while
+            the first bet is accepted.
+      140  - **Same key with different bet details:** rejected with an er
+           ror.
+     ...
+      165  | Results out of order | The older version is ignored |
+      166  | Correction after payment | The version is newer, so each bet
+           's old entries are reversed and the new outcome applied. The b
+           alance may go negative, which blocks bets and holds unsent wit
+           hdrawals |
+      167  | Bet accepted after we received the result | Cancelled and re
+           funded. This is final |
+      168 +| Bet commits just after the workers finish its market | Found
+          + by the next scan and handled by the same rules |             
+      169 
+      170 +**Scan for missed bets.** A bet can pass the market check and 
+          +commit a few milliseconds after the market closes. On busy mar
+          +kets the workers are still running and pick it up. On small on
+          +es they may have finished, so every 10 seconds (P) the workers
+          + look again for closed markets with unsettled bets. The same s
+          +can resumes work after a crash. We considered locking the mark
+          +et on every placement and left it out: it would add a lock to 
+          +every bet to prevent about 5 late settlements per week *(est.)
+          +*, and no money is at risk.                                   
+      171 +                                                              
+      172  **Voided and cancelled are different states.** Voided is an ou
+           tcome from the results provider, so a correction can change it
+           . Cancelled means the bet should never have been accepted, so
+           no later result can make it win.
+      173 
+      174  **Withdrawals during a correction.** A withdrawal still in "re
+           quested" is held while the available balance is negative. Once
+            it is "sending", we assume it cannot be stopped. The correcti
+           on and the payout worker both lock the wallet row, so one alwa
+           ys sees the other's result. Whether to cancel a held withdrawa
+           l to cover the debt is a business and regulatory decision.
+     ...
+      262  | 1 | **Shard throughput is not measured** | 8 shards assume a
+           bout 20,000 row writes/s each when settlement and a goal burst
+            overlap |
+      263  | 2 | **A shard failure stops 1/8 of users** | Every failover
+           uses part of the ~7.5 minutes of downtime allowed per month |
+      264  | 3 | **Payout retries depend on the provider** | If it does n
+           ot recognise a repeated withdrawal ID, a retry could pay twice
+           . We would have to check the payment status instead of retryin
+           g |
+      261 -| 4 | **Bets accepted while a market closes** | Settlement mus
+          -t not finish before in-flight placements commit |             
+      262 -| 5 | **Balance reads from standbys (P)** | Copies may lag mor
+          -e than 1 s during a burst |                                   
+      263 -| 6 | **Direct odds feed to every API instance** | The provide
+          -r may limit connections, or instances may briefly disagree on 
+          -a price. See [decision 001](decisions/001-prices-in-memory.md)
+          - |                                                            
+      265 +| 4 | **Balance reads from standbys (P)** | Copies may lag mor
+          +e than 1 s during a burst |                                   
+      266 +| 5 | **Direct odds feed to every API instance** | The provide
+          +r may limit connections, or instances may briefly disagree on 
+          +a price. See [decision 001](decisions/001-prices-in-memory.md)
+          + |                                                            
+
+⏺ No, the lock isn't worth it. About 32 of our 50M weekly bets would fall in
+  this window, and only ~5 of those would be missed by the workers, then settled
+  a few seconds late.
+
+  The math
+
+  With the check as the last step, the window is the time the commit takes: ~5
+  ms (est.), not the full 400 ms. I used our weekly football model, with bets
+  spread evenly over 90 minutes, and show 400 ms as a pessimistic limit.
+
+  ┌─────────┬────────────┬────────────────┬─────────────────┬───────────────┐
+  │ Match   │ Bets per   │ In the window  │ In the window   │ Workers need, │
+  │  size   │   market   │ per week, 5 ms │ per week, 400   │   per shard   │
+  │         │            │                │       ms        │               │
+  ├─────────┼────────────┼────────────────┼─────────────────┼───────────────┤
+  │ Top     │ 500,000    │ ~18            │ ~1,480          │ ~16 s         │
+  ├─────────┼────────────┼────────────────┼─────────────────┼───────────────┤
+  │ Medium  │ 50,000     │ ~9             │ ~740            │ ~1.6 s        │
+  ├─────────┼────────────┼────────────────┼─────────────────┼───────────────┤
+  │ Small   │ 5,000      │ ~5             │ ~360            │ ~0.2 s        │
+  └─────────┴────────────┴────────────────┴─────────────────┴───────────────┘
+
+  - Top and medium markets fix themselves. The workers are still settling when
+    the late bet commits, so they pick it up.
+  - Only small markets can miss a bet: ~5 per week, or ~360 in the pessimistic
+    case.
+  - The real number is probably lower, because the odds provider has usually
+    suspended the market before the result arrives. We would already be
+    rejecting those bets on price.
+  - The goal burst is the exception. If all 12,000 bets/s hit one market as it
+    closed, ~60 would be in the window at 5 ms. A market that busy takes seconds
+    to settle, so the workers would still catch them.
+
+  A missed bet doesn't lose money either: the stake is recorded and the bet
+  stays open until it's settled.
+
+  What I changed
+
+  In docs/architecture.md:
+  - Market check: it's now the last step before the commit, as you suggested.
+  - No lock: I listed it as considered and left out, with the reason.
+  - Scan for missed bets: every 10 seconds (provisional), workers look for
+    closed markets with unsettled bets. We already needed this to resume after a
+    crash, so it adds almost no complexity.
+  - Weak spot #4: removed.
+
+  We should measure how many bets the scan finds. If it's far more than
+  expected, we can reconsider the lock.
+
+  Next, I'd look at question 7, what breaks first at 10× load, together with the
+  shard estimate. That is now the biggest uncertainty, and it drives most of
+  the cost. Shall we go there?
+
+✻ Cooked for 40s · done 2:18 p. m.
+
+❯ Great. Add this decision as a pushback in ai/notes.md.                        
+                                                                                
+  Before moving on, run a new iteration through the questions against the       
+  draft, to check the status at this point.                                     
+
+⏺ Bash(cd /Users/fabian/Repositorios/draftea-dsa; mkdir -p ai; cat > ai/notes.md
+      <<'EOF'
+      # AI notes…)
+  ⎿  # Architecture
+
+     ## Approach
+     … +267 lines (ctrl+o to expand)
+  ⎿  Created ai/notes.md +16
+       1 +# AI notes                                                     
+       2 +                                                               
+       3 +Where the AI was wrong or shallow, what I overrode and why, and
+         + what was verified.                                            
+       4 +                                                               
+       5 +## Pushbacks                                                   
+       6 +                                                               
+       7 +### Locking the market on every bet                            
+       8 +                                                               
+       9 +| | |                                                          
+      10 +|---|---|                                                      
+      11 +| **Problem** | A bet can pass the market check and commit just
+         + after the market closes, when the workers have already finishe
+         +d settling it |                                                
+      12 +| **AI proposed** | A shared lock on the market for every bet, 
+         +and an exclusive lock to close it. It was correct, but the AI d
+         +id not estimate how often the problem happens |                
+      13 +| **My pushback** | It adds a lock and complexity to every bet,
+         + to cover a very specific moment. I asked how many bets we coul
+         +d expect in that window |                                      
+      14 +| **Result of the math** | About 32 of 50M weekly bets fall in 
+         +the window, assuming a 5 ms commit. The workers would miss abou
+         +t 5 of them, or about 360 if the window were 400 ms. A missed b
+         +et is settled late, and no money is lost |                     
+      15 +| **Decision** | No lock. The market check is the last step bef
+         +ore the commit, and workers scan every 10 seconds for closed ma
+         +rkets with unsettled bets |                                    
+      16 +| **Verified** | By calculation only. The commit time and the b
+         +ets per match are estimates. Counting the bets found by the sca
+         +n would confirm or reject the decision |                       
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ I added the pushback to ai/notes.md, with the math and a note that it's
+  verified only by calculation. It's written in your voice, so check that it
+  sounds like you.
+
+  The draft now answers 4 of the 9 questions, 4 partly, and 1 not yet. Last time
+  it was 1, 6 and 2. As before, I judged only what is written in the repo.
+
+  ┌─────────────────┬────────┬────────┬─────────────────────────────────────┐
+  │    Question     │ Before │  Now   │           What is missing           │
+  ├─────────────────┼────────┼────────┼─────────────────────────────────────┤
+  │ 1. Two bets at  │ Yes    │ Yes    │ A test to prove it                  │
+  │ once            │        │        │                                     │
+  ├─────────────────┼────────┼────────┼─────────────────────────────────────┤
+  │ 2. Retry after  │ Partly │ Yes    │ Nothing                             │
+  │ timeout         │        │        │                                     │
+  ├─────────────────┼────────┼────────┼─────────────────────────────────────┤
+  │ 3. 500,000 bets │ Partly │ Partly │ How long it takes. The crash and    │
+  │                 │        │        │ late-bet cases are solved           │
+  ├─────────────────┼────────┼────────┼─────────────────────────────────────┤
+  │ 4. Duplicates,  │        │        │ Nothing, if the provider sends      │
+  │ order,          │ Partly │ Yes    │ versions (assumption #2)            │
+  │ corrections     │        │        │                                     │
+  ├─────────────────┼────────┼────────┼─────────────────────────────────────┤
+  │                 │        │        │ Steps to rebuild a balance, and how │
+  │ 5. Source of    │ Partly │ Partly │  we prevent ledger edits. The       │
+  │ truth           │        │        │ reconcile and snapshot jobs are     │
+  │                 │        │        │ named but not described             │
+  ├─────────────────┼────────┼────────┼─────────────────────────────────────┤
+  │ 6. Events       │ No     │ Yes    │ Nothing, though two retention       │
+  │                 │        │        │ periods are provisional             │
+  ├─────────────────┼────────┼────────┼─────────────────────────────────────┤
+  │ 7. 10× load     │ No     │ No     │ What breaks first, and the plan for │
+  │                 │        │        │  it                                 │
+  ├─────────────────┼────────┼────────┼─────────────────────────────────────┤
+  │ 8. Code         │ Partly │ Partly │ Naming the patterns and why we use  │
+  │ structure       │        │        │ them                                │
+  ├─────────────────┼────────┼────────┼─────────────────────────────────────┤
+  │ 9. What we      │        │        │ One list with reasons. The          │
+  │ don't build     │ Partly │ Partly │ decisions are spread across the     │
+  │                 │        │        │ documents                           │
+  └─────────────────┴────────┴────────┴─────────────────────────────────────┘
+
+  Correction on question 3: I said workers need ~16 s per shard for a
+  500,000-bet market. That is the speed we need to meet our target, not one we
+  measured. Dropping the lock still makes sense, because a missed bet is only
+  settled late.
+
+  Problems I found in the draft
+
+  1. A failover could lose money. We assume that losing a zone loses no data,
+     but the draft never says a commit waits for a standby. Without that, we
+     could acknowledge a deposit, lose the primary, and the provider wouldn't
+     send it again. Fix: every commit waits for at least one standby in another
+     zone.
+  2. Settlement batches can block each other. Two batches may lock the same
+     wallets in a different order, and PostgreSQL would then abort one. No money
+     is lost, but it slows settlement. Fix: always lock wallets in user ID
+     order.
+  3. Placement priority has no mechanism. Assumption #6 says placement goes
+     before settlement, but nothing enforces it. Fix: workers slow down when
+     placement latency rises.
+  4. Two details are missing: the time each bet was accepted, which the
+     "cancelled" rule needs, and the stake and payout limits in the placement
+     diagram.
+
+  Still missing for the submission
+
+  - Not started: README.md (only a stub), docs/operations.md, specs/ and
+    ai/transcripts/.
+  - Incomplete: the stores section of data-and-events.md, and decision records
+    (we have 1 of the 5 to 8 required).
+  - Length: assumptions.md has ~700 words and probably exceeds its one-page
+    limit. They stop reading there, so we'll need to trim it.
+
+  Next step
+
+  I'd fix the four problems first, since they're small and the first one can
+  lose money. Then we can take question 7 and the time for question 3 together,
+  because both depend on how much one shard can handle.
+
+  Do you agree with the four fixes?
+
+✻ Baked for 51s · done 2:21 p. m.
+
+❯ Regarding 5: the source of truth is the ledger. Processing all the entries    
+  for a given user should give the balance (not only the current balance, but   
+  also the balance at any time). To prevent edits, the role used by the app     
+  should allow only insert on the ledger, no updates, but that is not enough to 
+  prevent manual edits from the DB itself, nor even guarantee integrity of the  
+  records).                                                                     
+
+⏺ You're right on all three points. The open part is how to detect an edit made
+  directly in the database, so I'm writing that into the draft along with your
+  answer. I'm also applying the four fixes, since you raised no objection.
+
+∷ Interrupted · What should Claude do instead?
+
+❯ Regarding 5: the source of truth is the ledger. Processing all the entries    
+  for a given user should give the balance (not only the current balance, but   
+  also the balance at any time). To prevent edits, the role used by the app     
+  should allow only insert on the ledger, no updates, but that is not enough to 
+  prevent manual edits from the DB itself, nor even guarantee integrity of the  
+  records). No objections on the problems you found                             
+
+⏺ Good, so I'll apply the four fixes and write up question 5, including how we
+  detect an edit made directly in the database.
+
+⏺ Bash(cd /Users/fabian/Repositorios/draftea-dsa; cat >
+      /private/tmp/claude-501/s/040426648559/scratchpad/edit6.py <<'EOF'
+      def apply(p, edits):…)
+  ⎿  diff --git a/docs/data-and-events.md b/docs/data-and-events.md
+     new file mode 100644
+     index 0000000..679c26d
+     … +70 lines (ctrl+o to expand)
+  ⎿  Updated docs/architecture.md +13 -4
+       6 
+       7  **What we mean by shard:** one of 8 separate PostgreSQL databas
+          es. All 8 have the same tables, but each holds a different 1/8
+          of the users. Each shard runs on 3 servers: a primary that take
+          s every write, and 2 standbys that copy it, serve balance reads
+           and replace it if it fails. That is 24 database servers in tot
+          al.
+       8 
+       9 +**Every commit waits until at least one standby, in another zon
+         +e, has saved it.** Only a standby that has every commit can tak
+         +e over, so a failover loses nothing we accepted. The cost is a 
+         +few milliseconds per commit *(est.)*. If both standbys of a sha
+         +rd are down, it stops accepting writes instead of risking a los
+         +s.                                                             
+      10 +                                                               
+      11  ## Context
+      12 
+      13  ```mermaid
+     ...
+      42      worker["Settlement workers"]
+      43      payout["Payout worker"]
+      44      publisher["Event publisher"]
+      43 -    jobs["Scheduled jobs<br/>reconcile, snapshot, archive"]    
+      45 +    jobs["Scheduled jobs<br/>copy and check ledger,<br/>snapsho
+         +t, archive"]                                                   
+      46      subgraph db["PostgreSQL: 8 separate databases, users split
+          between them"]
+      47        s1[("Shard 1<br/>1 primary + 2 standbys")]
+      48        s2[("Shard 2<br/>1 primary + 2 standbys")]
+     ...
+      76  | **Settlement workers (P)** | Settle bets in batches, shard by
+           shard | Another worker continues with the bets left |
+      77  | **Payout worker** | Sends withdrawals to the payment provider
+           | Another copy continues; unfinished withdrawals are retried w
+          ith the same ID |
+      78  | **Event publisher** | Sends saved events to Kafka (P) | Event
+          s wait in the database; none are lost |
+      79 +| **Scheduled jobs** | Copy the ledger to write-once storage, c
+         +heck it, save snapshots and archive old entries | Checks are de
+         +layed; betting and settlement continue |                       
+      80  | **PostgreSQL shard** | Source of truth for its users | A stan
+          dby takes over; 1/8 of users cannot bet meanwhile |
+      81 
+      82  Kafka only carries outgoing events, in three topics: bets, depo
+          sits and withdrawals (see [data-and-events.md](data-and-events.
+          md)). If it fails, betting and settlement continue.
+     ...
+       89  |---|---|
+       90  | `wallet` | One row per user: `available`, `reserved`, `curre
+           ncy`, and `version`, which increases with every change |
+       91  | `ledger_entry` | Append-only. Amount, reason, reference. Ent
+           ries that change the user's wallet also store its new `version
+           ` and balance, which gives their order |
+       89 -| `bet` | Stake, odds, list of selections, `settled_version`, 
+          -and status: open, won, lost, voided or cancelled. Unique by us
+          -er and request key |                                          
+       92 +| `bet` | Stake, odds, list of selections, time accepted, `set
+          +tled_version`, and status: open, won, lost, voided or cancelle
+          +d. Unique by user and request key |                           
+       93  | `market` | Latest result and its version, and when the first
+            result closed it. Copied on every shard |
+       94  | `deposit` | Amount, and the provider's payment ID, which is
+           unique |
+       95  | `withdrawal` | Amount and status: requested, sending, paid o
+           r failed. Unique by user and request key |
+       96  | `outbox` | Events waiting to be published |
+       97 
+       95 -The ledger is the source of truth. `wallet` is a running total
+          -, updated in the same transaction. Both sides of every movemen
+          -t are recorded and must sum to zero:                          
+       98 +The ledger is the source of truth. `wallet` is a running total
+          +, updated in the same transaction. [Proving a balance](data-an
+          +d-events.md#proving-a-balance) explains how we rebuild it and 
+          +detect edits. Both sides of every movement are recorded and mu
+          +st sum to zero:                                               
+       99 
+      100  | Movement (example) | Entries |
+      101  |---|---|
+     ...
+      125      A-->>P: Original bet
+      126    else Bet exists with different details
+     … +20 lines (ctrl+o to expand)
+  ⎿  Updated docs/data-and-events.md +31 -1
+       1  # Data and events
+       2 
+       3 -> **Draft.** Only the events are covered so far. Stores, access
+         - patterns and the consistency model are still to be written. Fi
+         -gures marked *(est.)* are ours.                                
+       3 +> **Draft.** Covers how we prove a balance, and the events. Sto
+         +res, access patterns and the consistency model are still to be 
+         +written. Figures marked *(est.)* are ours.                     
+       4 
+       5 +## Proving a balance                                           
+       6 +                                                               
+       7 +The ledger is the source of truth. Adding up all the entries of
+         + a user, in `version` order, gives the balance now or at any ea
+         +rlier moment.                                                  
+       8 +                                                               
+       9 +| To get | We do |                                             
+      10 +|---|---|                                                      
+      11 +| **Current balance** | Add the entries since the user's last s
+         +napshot and compare with `wallet` |                            
+      12 +| **Balance at a past moment** | Take the last snapshot before 
+         +it and add the entries up to that moment |                     
+      13 +| **History older than 90 days** | The same, from write-once st
+         +orage |                                                        
+      14 +                                                               
+      15 +A snapshot of each wallet is saved before its old entries leave
+         + the database. If `wallet` is wrong, we rebuild it from the led
+         +ger. If the ledger is wrong, we add a correcting entry and neve
+         +r edit the old one.                                            
+      16 +                                                               
+      17 +### Protecting the ledger                                      
+      18 +                                                               
+      19 +The application's database role can only insert and read ledger
+         + entries. That stops our code from changing them, but not an ad
+         +ministrator, and it does not prove that the entries are right. 
+         +So we also check them:                                         
+      20 +                                                               
+      21 +| Problem | How we detect it |                                 
+      22 +|---|---|                                                      
+      23 +| Amount changed | The entry's saved balance no longer equals t
+         +he previous balance plus the amount |                          
+      24 +| Entry deleted | A `version` number is missing, or the movemen
+         +t does not sum to zero |                                       
+      25 +| Any field changed, with the rest adjusted to match | The entr
+         +y differs from its copy in write-once storage |                
+      26 +| Invented deposit or payout | It does not appear in the paymen
+         +t provider's records |                                         
+      27 +| Bug in our own code | Movements do not sum to zero, or `walle
+         +t` differs from the ledger |                                   
+      28 +                                                               
+      29 +**The write-once copy is made every hour (P), not after 90 days
+         +.** Nobody can change or delete it for 5 years, including our a
+         +dministrators. It costs about 5% more storage, because the firs
+         +t 90 days are stored twice. The checks run daily (P), and any d
+         +ifference alerts on-call.                                      
+      30 +                                                               
+      31 +**Remaining risk:** an administrator could change an entry befo
+         +re it is copied and adjust everything else to match. Administra
+         +tor access is therefore temporary and logged outside the databa
+         +se.                                                            
+      32 +                                                               
+      33 +**Considered and left out:** linking entries with hashes, so th
+         +at changing one breaks all the following ones. An administrator
+         + could recalculate the hashes, so we would need the external co
+         +py anyway.                                                     
+      34 +                                                               
+      35  ## Events
+      36 
+      37  Each event is saved in the `outbox` table in the same transacti
+          on as the change it describes, and then sent to Kafka. An event
+           is therefore sent only if the change was saved.
+
+⏺ Bash(cd /Users/fabian/Repositorios/draftea-dsa; python3 - <<'EOF'
+      p="docs/data-and-events.md"…)
+  ⎿  19:The application's database role can only insert and read ledger ent
+     ries. Only the archive job, with its own role, can remove entries, and
+      only after they are copied and checked. Limiting the application's ro
+     … +2 lines (ctrl+o to expand)
+  ⎿  Updated docs/data-and-events.md +1 -1
+      16 
+      17  ### Protecting the ledger
+      18 
+      19 -The application's database role can only insert and read ledger
+         - entries. That stops our code from changing them, but not an ad
+         -ministrator, and it does not prove that the entries are right. 
+         -So we also check them:                                         
+      19 +The application's database role can only insert and read ledger
+         + entries. Only the archive job, with its own role, can remove e
+         +ntries, and only after they are copied and checked. Limiting th
+         +e application's role stops our code from changing them, but not
+         + an administrator, and it does not prove that the entries are r
+         +ight. So we also check them:                                   
+      20 
+      21  | Problem | How we detect it |
+      22  |---|---|
+
+⏺ I've written your answer into the draft: the ledger gives the balance at any
+  moment, and the app's role can only insert and read. With the part on direct
+  edits added, question 5 is now answered, so we're at 5 of 9.
+
+  Edits made directly in the database
+
+  We can't fully prevent them, because an administrator can always get around
+  permissions. What we can do is make them detectable, by keeping a copy that
+  administrators can't change either:
+
+  ┌──────────────────────────────┬──────────────────────────────────────────┐
+  │           Problem            │             How we detect it             │
+  ├──────────────────────────────┼──────────────────────────────────────────┤
+  │                              │ The entry's saved balance no longer      │
+  │ Amount changed               │ matches the previous balance plus the    │
+  │                              │ amount                                   │
+  ├──────────────────────────────┼──────────────────────────────────────────┤
+  │ Entry deleted                │ A version number is missing, or the      │
+  │                              │ movement doesn't sum to zero             │
+  ├──────────────────────────────┼──────────────────────────────────────────┤
+  │ Entry changed, and           │                                          │
+  │ everything else adjusted to  │ It differs from its write-once copy      │
+  │ match                        │                                          │
+  ├──────────────────────────────┼──────────────────────────────────────────┤
+  │ Invented deposit or payout   │ It isn't in the payment provider's       │
+  │                              │ records                                  │
+  └──────────────────────────────┴──────────────────────────────────────────┘
+
+  - The main change is when we copy. The draft moved entries to write-once
+    storage after 90 days. Now we copy them every hour, for about 5% more
+    storage, and check them daily. Both intervals are provisional.
+  - Remaining risk: an administrator could change an entry before it's copied. I
+    documented this, with temporary and logged administrator access to limit
+    it.
+  - Hash chain left out: linking entries with hashes is a common answer, but an
+    administrator could recalculate them, so we'd need the external copy anyway.
+  - One exception to insert-only: old entries must leave the database after 90
+    days. Only the archive job can remove them, using its own role, once they're
+    copied and checked.
+
+  The four fixes are in
+
+  1. Failover: every commit waits for a standby in another zone. If both
+     standbys of a shard are down, that shard stops accepting writes instead of
+     risking a loss.
+  2. Batches blocking each other: they now lock wallets in user ID order.
+  3. Placement first: workers pause between batches while placement p99 is above
+     200 ms (provisional).
+  4. Missing details: added the bet's accepted time and the stake and payout
+     limits.
+
+  Next step
+
+  Next are question 7 and the settlement time in question 3. Both depend on how
+  much one shard can handle, which is still my estimate of 20,000 writes/s.
+
+  I suggest measuring it with a small test against a local PostgreSQL:
+  placements and settlement batches running together, checking that no balance
+  goes negative and that the ledger always matches. A laptop won't give us
+  production numbers, but it would show whether the estimate is realistic and
+  prove question 1. It could also be the optional code in the submission.
+
+  Do you want to run that test first, or do the 10× analysis on paper?
+
+✻ Cooked for 32s · done 2:27 p. m.
+
+❯ Let me review the draft, I got confused with the last changes.                
+
+⏺ Sure, take your time. I won't change anything while you review. I packed too
+  much into that last round, so here is what changed and where.
+
+  The core design is the same: users are split across 8 databases, every money
+  movement is one transaction, and the ledger is the source of truth.
+
+  ┌──────────────┬──────────────────────────────┬──────────────────────────┐
+  │ Last changes │            Where             │     In one sentence      │
+  ├──────────────┼──────────────────────────────┼──────────────────────────┤
+  │ Proving a    │                              │ Add up the ledger to get │
+  │ balance      │ docs/data-and-events.md,     │  any balance, and        │
+  │ (new)        │ first section                │ compare it with a copy   │
+  │              │                              │ nobody can edit          │
+  ├──────────────┼──────────────────────────────┼──────────────────────────┤
+  │              │ docs/architecture.md,        │ A write is only          │
+  │ Failover     │ Approach                     │ confirmed once a second  │
+  │              │                              │ server has it            │
+  ├──────────────┼──────────────────────────────┼──────────────────────────┤
+  │              │ docs/architecture.md,        │ Batches lock wallets in  │
+  │ Lock order   │ Settlement                   │ the same order, so they  │
+  │              │                              │ don't block each other   │
+  ├──────────────┼──────────────────────────────┼──────────────────────────┤
+  │ Placement    │ docs/architecture.md,        │ Settlement slows down    │
+  │ goes first   │ Settlement                   │ when placing bets gets   │
+  │              │                              │ slow                     │
+  ├──────────────┼──────────────────────────────┼──────────────────────────┤
+  │ Bet limits   │ docs/architecture.md,        │ Two missing details,     │
+  │ and accepted │ Placement and Core data      │ with no change to the    │
+  │  time        │                              │ design                   │
+  └──────────────┴──────────────────────────────┴──────────────────────────┘
+
+  I'd read architecture.md first, from top to bottom, and then "Proving a
+  balance". You can skip the rest of data-and-events.md, since the events
+  haven't changed since we agreed on them.
+
+  Anything marked (P) is a value I picked and we haven't discussed, such as the
+  hourly copy or the 200 ms limit.
+
+  If something is still unclear, tell me which part, even just "I don't get X".
+  If you can't follow it, the draft needs to be simpler, because you'll have to
+  defend it live. The shard test and the 10× question can wait until you're
+  done.
+
+✻ Cogitated for 9s · done 2:30 p. m.
+
+※ recap: We're designing Draftea's wallet and bet settlement system for the challenge, and you're reviewing the draft after the last round of changes. Next, read docs/architecture.md from the top and tell me which parts are confusing. (turn off recaps in /config)
+
+❯ ok, from the architecture part, seems like only missing thing is #5. #3       
+  involves doing the math with the current architecture, as #7. #8 and #9 can   
+  be discussed afterwards.                                                      
+
+⏺ Question 5 is already answered, but in the other file: "Proving a balance", at
+  the top of docs/data-and-events.md. architecture.md only links to it.
+
+  Now I'll do the math for #3 and #7, counting the writes again from the current
+  draft.
+
+  Ran 1 shell command (ctrl+o to expand)
+
+⏺ Both work out on paper, if one shard can handle 20,000 row writes/s, which we
+  still haven't tested.
+
+  Correction: recounting from the current draft, a full overlap (goal burst + 4
+  markets settling) needs more than the ~20,000/s per shard I gave you:
+
+  ┌────────────────────────┬─────────────────────────────┬──────────────────┐
+  │                        │       Row writes each       │  Per shard, at   │
+  │                        │                             │     the peak     │
+  ├────────────────────────┼─────────────────────────────┼──────────────────┤
+  │ Placement              │ 5 (wallet, bet, 2 ledger    │ 7,500/s          │
+  │                        │ entries, event)             │                  │
+  ├────────────────────────┼─────────────────────────────┼──────────────────┤
+  │ Settlement, 40%        │ 3 if lost, 5 if won = 3.8   │ ~15,000/s        │
+  │ winners (est.)         │ on average                  │                  │
+  ├────────────────────────┼─────────────────────────────┼──────────────────┤
+  │ Total                  │                             │ ~22,500/s        │
+  └────────────────────────┴─────────────────────────────┴──────────────────┘
+
+  This excludes deleting sent events. Deleting them one by one would raise the
+  total to ~28,000/s, so I'd delete them in bulk.
+
+  Question 3: how long settlement takes
+
+  Time to settle 95% of the bets, with a 60 s target:
+
+  ┌──────────────────────────┬─────────────────────┬────────────────────────┐
+  │      Placement load      │ One market, 500,000 │ Four markets at once,  │
+  │                          │         bets        │        2M bets         │
+  ├──────────────────────────┼─────────────────────┼────────────────────────┤
+  │ Quiet (200/s)            │ 11 s                │ 45 s                   │
+  ├──────────────────────────┼─────────────────────┼────────────────────────┤
+  │ Peak (4,000/s)           │ 13 s                │ 52 s                   │
+  ├──────────────────────────┼─────────────────────┼────────────────────────┤
+  │ Goal burst (12,000/s for │ 18 s                │ 69 s                   │
+  │  60 s)                   │                     │                        │
+  └──────────────────────────┴─────────────────────┴────────────────────────┘
+
+  - One market, which is what the brief asks, meets the target easily. It would
+    still do so at ~11,300 writes/s per shard.
+  - Only the extreme case misses it, by 9 s, and it stays well under the
+    5-minute limit. I'd accept that, because we chose to put placement first.
+  - If a worker dies, we lose at most its current batch, and the next scan
+    resumes within ~10 s.
+
+  Question 7: what breaks at 10×
+
+  ┌───────┬───────────────┬───────────────────────────┬─────────────────────┐
+  │ Order │  What breaks  │           When            │    What we'd do     │
+  ├───────┼───────────────┼───────────────────────────┼─────────────────────┤
+  │       │               │ ~2.7× the burst with      │                     │
+  │ 1     │ Writes to the │ placement alone. With 4   │ Add shards: ~80 at  │
+  │       │  primaries    │ markets settling, we're   │ 10×                 │
+  │       │               │ already at the limit      │                     │
+  ├───────┼───────────────┼───────────────────────────┼─────────────────────┤
+  │       │               │                           │ Adding shards also  │
+  │ 2     │ Balance reads │ 15,000/s per standby      │ adds standbys, so   │
+  │       │               │ today, 150,000/s at 10×   │ it goes back to     │
+  │       │               │                           │ 15,000/s            │
+  ├───────┼───────────────┼───────────────────────────┼─────────────────────┤
+  │       │               │ ~200 API instances, each  │ A connection pooler │
+  │ 3     │ Connections   │ talking to ~80 shards     │  in front of each   │
+  │       │               │                           │ shard               │
+  ├───────┼───────────────┼───────────────────────────┼─────────────────────┤
+  │ 4     │ Odds feed     │ ~200 connections to the   │ The odds receiver   │
+  │       │               │ provider                  │ from decision 001   │
+  └───────┴───────────────┴───────────────────────────┴─────────────────────┘
+
+  The real limit at 10× is operations: 80 shards are 240 servers, too many for 6
+  engineers to run by hand. Well before that, I'd compare automating it with
+  moving to a distributed database.
+
+  One cheap change now: use 1,024 user groups instead of 256. Over 80 shards,
+  256 groups would leave some shards with 25% more users than average. With
+  1,024, it's under 2%.
+
+  To confirm
+
+  1. Delete sent events in bulk.
+  2. Accept 69 s in the extreme case, and keep 8 shards until we test.
+  3. Start with 1,024 groups.
+
+  Do you agree with these three? If so, I'll write the math in
+  docs/operations.md and update the draft. Then we can go to #8 and #9.
+
+✻ Sautéed for 59s · done 2:37 p. m.
+❯ In #3, we prioritize placement (which has a "lower" threshold) over           
+  settlement, right? I'll take a break, so let's write down these last          
+  conclusions (pending to review), so I can pick it up from there when I come   
+  back.                                                                         
+
+⏺ Yes. Placement has to answer within 400 ms, while settlement has 60 s for 95%
+  of bets and 5 minutes for all of them. When they compete, settlement can wait
+  without breaking its 5-minute limit.
+
+  I'm writing the conclusions down now, marked as pending your review.
+
+⏺ Bash(cd /Users/fabian/Repositorios/draftea-dsa; ls docs; cat >
+      docs/operations.md <<'EOF'
+      # Operations…)
+  ⎿  architecture.md
+     assumptions.md
+     data-and-events.md
+     … +2 lines (ctrl+o to expand)
+  ⎿  Created docs/operations.md +58
+       1 +# Operations                                                   
+       2 +                                                               
+       3 +> **Draft, pending review.** Only the capacity math is covered 
+         +so far. SLOs, failure modes, rollout and cost are still to be w
+         +ritten. Figures marked *(est.)* are ours.                      
+       4 +>                                                              
+       5 +> **To confirm** (not applied to [architecture.md](architecture
+         +.md) yet):                                                     
+       6 +> 1. Delete sent events from `outbox` in bulk, not one by one. 
+       7 +> 2. Accept 69 s in the extreme settlement case, and keep 8 sha
+         +rds until we run a load test.                                  
+       8 +> 3. Start with 1,024 user groups instead of 256.              
+       9 +>                                                              
+      10 +> If confirmed, `architecture.md` also needs its weak spot #1 u
+         +pdated from ~20,000 to ~22,500 row writes/s per shard.         
+      11 +>                                                              
+      12 +> **Next:** question 8 (code structure) and question 9 (what we
+         + do not build).                                                
+      13 +                                                               
+      14 +## Capacity                                                    
+      15 +                                                               
+      16 +Everything here depends on one number we have not tested: **a s
+         +hard can handle 20,000 row writes/s** *(est.)*.                
+      17 +                                                               
+      18 +### Load per shard at the peak                                 
+      19 +                                                               
+      20 +The peak is a goal burst (12,000 bets/s) while 4 markets of 500
+         +,000 bets settle at once, with 95% of them done in 60 s.       
+      21 +                                                               
+      22 +| | Row writes each | Per shard, with 8 shards |               
+      23 +|---|---|---|                                                  
+      24 +| Placement | 5: wallet, bet, 2 ledger entries, event | 7,500/s
+         + |                                                             
+      25 +| Settlement | 3 if lost (bet, ledger entry, event), 5 if won (
+         +also wallet and another ledger entry). With 40% winners *(est.)
+         +*, 3.8 on average | ~15,000/s |                                
+      26 +| **Total** | | **~22,500/s** |                                
+      27 +                                                               
+      28 +This assumes sent events are deleted in bulk. Deleting them one
+         + by one adds a write per event, for a total of ~28,000/s.      
+      29 +                                                               
+      30 +### Settlement time                                            
+      31 +                                                               
+      32 +Placement goes first: it must answer in 400 ms, while settlemen
+         +t has 60 s for 95% of a market's bets and 5 minutes for all of 
+         +them. Settlement uses the capacity that placement leaves free. 
+      33 +                                                               
+      34 +Time to settle 95% of the bets:                                
+      35 +                                                               
+      36 +| Placement load | One market, 500,000 bets | Four markets at o
+         +nce, 2M bets |                                                 
+      37 +|---|---|---|                                                  
+      38 +| Quiet, 200/s | 11 s | 45 s |                                 
+      39 +| Peak, 4,000/s | 13 s | 52 s |                                
+      40 +| Goal burst, 12,000/s for 60 s, then 4,000/s | 18 s | **69 s**
+         + |                                                             
+     … +18 lines (ctrl+o to expand)
+
+⏺ It's all saved in docs/operations.md, marked as draft, pending review. I
+  haven't applied any of these conclusions to architecture.md.
+
+  I also wrote down a limit of the 69 s figure: workers pause completely while
+  placement p99 is above 200 ms. If a burst slows placement that much,
+  settlement takes longer than the table shows.
+
+  When you come back:
+
+  1. Review the capacity math and confirm three points, also listed at the top
+     of the file:
+     - Delete sent events in bulk.
+     - Accept 69 s in the extreme case, and keep 8 shards until we test.
+     - Use 1,024 user groups instead of 256.
+  2. Decide on the load test. The whole file depends on one shard handling
+     20,000 writes/s, which is still my estimate.
+  3. Discuss #8 and #9, code structure and what we don't build.
+
+  Nothing is committed to git yet: docs/, ai/ and session01.txt exist only on
+  your machine. If you want a commit before your break, just tell me.
+
+  Enjoy the break!
+
+✻ Crunched for 24s · done 2:41 p. m.
+
+※ recap: We're designing Draftea's wallet and bet settlement system, and the capacity math for settlement time and 10x load is drafted in docs/operations.md. Next, review it and confirm the three points listed at the top of that file.
